@@ -1,13 +1,20 @@
 import axios, { AxiosError } from 'axios';
 import type { AxiosRequestConfig, AxiosResponse, RawAxiosRequestHeaders, ResponseType } from 'axios';
+import type * as http from 'node:http';
 import https from 'node:https';
+import * as net from 'node:net';
+import type { AgentConnectOpts } from 'agent-base';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import {
     RequestFilteringHttpAgent,
     RequestFilteringHttpsAgent
 } from 'request-filtering-agent';
 import { config, getProxyUrl } from '../config.js';
-import { assertPublicHttpUrlResolved, isPrivateOrLocalHostname } from './urlSafety.js';
+import {
+    assertPublicHttpUrlResolved,
+    isPrivateOrLocalHostname,
+    resolvePinnedPublicAddress
+} from './urlSafety.js';
 
 type BuildAxiosRequestOptions = {
     allowInsecureTls?: boolean;
@@ -67,14 +74,47 @@ function getFilteringHttpsAgent(allowInsecureTls: boolean): RequestFilteringHttp
     return agent;
 }
 
-function getProxyAgent(proxyUrl: string, allowInsecureTls: boolean): HttpsProxyAgent<string> {
-    const cacheKey = `${proxyUrl}::${allowInsecureTls ? 'insecure' : 'secure'}`;
+class SsrfSafeHttpsProxyAgent extends HttpsProxyAgent<string> {
+    override async connect(req: http.ClientRequest, opts: AgentConnectOpts): Promise<net.Socket> {
+        if (!opts.host) {
+            return super.connect(req, opts);
+        }
+
+        const originalHost = opts.host;
+        const pinnedIp = await resolvePinnedPublicAddress(originalHost, 'Proxy target');
+        if (!pinnedIp || pinnedIp === originalHost) {
+            return super.connect(req, opts);
+        }
+
+        const nextOpts: AgentConnectOpts = opts.secureEndpoint
+            ? {
+                ...opts,
+                host: pinnedIp,
+                // Preserve original hostname for TLS SNI and certificate verification
+                // when CONNECT is pinned to the validated public IP.
+                servername: opts.servername ?? (net.isIP(originalHost) === 0 ? originalHost : undefined),
+            }
+            : {
+                ...opts,
+                host: pinnedIp,
+            };
+        return super.connect(req, nextOpts);
+    }
+}
+
+function getProxyAgent(
+    proxyUrl: string,
+    allowInsecureTls: boolean,
+    trustedStaticHost: boolean
+): HttpsProxyAgent<string> {
+    const cacheKey = `${proxyUrl}::${allowInsecureTls ? 'insecure' : 'secure'}::${trustedStaticHost ? 'trusted' : 'filtered'}`;
     const cachedAgent = proxyAgents.get(cacheKey);
     if (cachedAgent) {
         return cachedAgent;
     }
 
-    const agent = new HttpsProxyAgent(proxyUrl, {
+    const AgentCtor = trustedStaticHost ? HttpsProxyAgent : SsrfSafeHttpsProxyAgent;
+    const agent = new AgentCtor(proxyUrl, {
         rejectUnauthorized: !allowInsecureTls
     });
     proxyAgents.set(cacheKey, agent);
@@ -167,7 +207,7 @@ export function buildAxiosRequestOptions(options: BuildAxiosRequestOptions = {})
 
     const effectiveProxyUrl = getProxyUrl();
     if (effectiveProxyUrl) {
-        const proxyAgent = getProxyAgent(effectiveProxyUrl, allowInsecureTls);
+        const proxyAgent = getProxyAgent(effectiveProxyUrl, allowInsecureTls, trustedStaticHost);
         requestOptions.httpAgent = proxyAgent;
         requestOptions.httpsAgent = proxyAgent;
     } else if (trustedStaticHost) {

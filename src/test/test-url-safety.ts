@@ -1,4 +1,10 @@
-import { __setDnsLookupForTests, assertPublicHttpUrlResolved, isPublicHttpUrl, isPrivateOrLocalHostname } from '../utils/urlSafety.js';
+import {
+    __setDnsLookupForTests,
+    assertPublicHttpUrlResolved,
+    isPublicHttpUrl,
+    isPrivateOrLocalHostname,
+    resolvePinnedPublicAddress
+} from '../utils/urlSafety.js';
 
 type Case = {
     value: string;
@@ -163,6 +169,14 @@ async function runFakeIpCidrsCases(): Promise<void> {
 
         await assertPublicHttpUrlResolved('https://public-ip.example/');
         console.log('✅ FAKE_IP_CIDRS: public DNS answer still allowed');
+
+        const pinnedFake = await resolvePinnedPublicAddress('fake-ip.example');
+        assertEqual(pinnedFake === undefined, true, 'FAKE_IP_CIDRS: resolvePinnedPublicAddress should keep hostname for synthetic fake-ip');
+        console.log('✅ FAKE_IP_CIDRS: synthetic fake-ip does not pin local fake IP');
+
+        const pinnedPublic = await resolvePinnedPublicAddress('public-ip.example');
+        assertEqual(pinnedPublic === '8.8.8.8', true, 'FAKE_IP_CIDRS: resolvePinnedPublicAddress should pin real public IP');
+        console.log('✅ FAKE_IP_CIDRS: real public DNS answer pins 8.8.8.8');
 
         blocked = false;
         try {
