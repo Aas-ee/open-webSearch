@@ -1,6 +1,10 @@
+import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
+import type { AddressInfo } from 'node:net';
 import { config } from '../config.js';
-import { buildAxiosRequestOptions } from '../utils/httpRequest.js';
+import { buildAxiosRequestOptions, requestWithSafeRedirects } from '../utils/httpRequest.js';
+import { __setDnsLookupForTests } from '../utils/urlSafety.js';
 
 function assert(condition: unknown, message: string): void {
     if (!condition) {
@@ -8,7 +12,7 @@ function assert(condition: unknown, message: string): void {
     }
 }
 
-function main(): void {
+async function main(): Promise<void> {
     const originalUseProxy = config.useProxy;
     const originalProxyUrl = config.proxyUrl;
     const originalFakeIpCidrs = [...config.fakeIpCidrs];
@@ -71,8 +75,11 @@ function main(): void {
         assert((proxiedInsecureOptions.httpsAgent as any).connectOpts.rejectUnauthorized === false, 'proxied insecure TLS should be opt-in');
         console.log('✅ proxied insecure TLS remains opt-in');
 
+        await runProxySsrfPinningTests();
+
         console.log('\nHTTP request options tests passed.');
     } finally {
+        __setDnsLookupForTests();
         config.useProxy = originalUseProxy;
         config.proxyUrl = originalProxyUrl;
         config.fakeIpCidrs = originalFakeIpCidrs;
@@ -80,4 +87,89 @@ function main(): void {
     }
 }
 
-main();
+async function runProxySsrfPinningTests(): Promise<void> {
+    const connectTargets: string[] = [];
+    const innerHostHeaders: Array<string | undefined> = [];
+
+    const markerServer = http.createServer((req, res) => {
+        innerHostHeaders.push(req.headers.host);
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('PINNED_TARGET_OK');
+    });
+    await new Promise<void>((resolve) => markerServer.listen(0, '127.0.0.1', () => resolve()));
+    const markerPort = (markerServer.address() as AddressInfo).port;
+
+    const proxyServer = http.createServer((_req, res) => {
+        res.writeHead(405);
+        res.end();
+    });
+    proxyServer.on('connect', (req, clientSocket, head) => {
+        connectTargets.push(req.url ?? '');
+        const upstream = net.connect(markerPort, '127.0.0.1', () => {
+            clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+            if (head.length > 0) {
+                upstream.write(head);
+            }
+            upstream.pipe(clientSocket);
+            clientSocket.pipe(upstream);
+        });
+        upstream.on('error', () => clientSocket.destroy());
+        clientSocket.on('error', () => upstream.destroy());
+    });
+    await new Promise<void>((resolve) => proxyServer.listen(0, '127.0.0.1', () => resolve()));
+    const proxyPort = (proxyServer.address() as AddressInfo).port;
+
+    try {
+        config.useProxy = true;
+        config.proxyUrl = `http://127.0.0.1:${proxyPort}`;
+        config.fakeIpCidrs = [];
+
+        // 1. Proxy mode must send CONNECT <resolved-public-ip>:<port> while preserving Host header.
+        __setDnsLookupForTests(async () => [{ address: '93.184.216.34' }]);
+        const pinnedOpts = buildAxiosRequestOptions();
+        const pinnedRes = await requestWithSafeRedirects('GET', 'http://pin-target.example/test', pinnedOpts);
+        assert(pinnedRes.status === 200 && pinnedRes.data === 'PINNED_TARGET_OK', 'proxied pinned request should succeed');
+        assert(connectTargets[0] === '93.184.216.34:80', `expected CONNECT to pinned IP 93.184.216.34:80, got ${connectTargets[0]}`);
+        assert(innerHostHeaders[0] === 'pin-target.example', `expected Host header pin-target.example, got ${innerHostHeaders[0]}`);
+        console.log('✅ proxy CONNECT pins resolved public IP while preserving Host header');
+
+        // 2. TOCTOU / DNS rebinding between pre-flight check and socket connect must be blocked
+        //    before any CONNECT request reaches the proxy.
+        const countBeforeRebind = connectTargets.length;
+        let lookupCall = 0;
+        __setDnsLookupForTests(async () => {
+            lookupCall++;
+            // Call 1: pre-flight assertPublicHttpUrlResolved -> public IP
+            // Call 2: connection-time resolvePinnedPublicAddress inside proxy agent -> private IP
+            return lookupCall === 1
+                ? [{ address: '93.184.216.34' }]
+                : [{ address: '127.0.0.1' }];
+        });
+        let rebindBlocked = false;
+        let rebindMessage = '';
+        try {
+            await requestWithSafeRedirects('GET', 'http://rebind.example/secret', buildAxiosRequestOptions());
+        } catch (err: any) {
+            rebindBlocked = true;
+            rebindMessage = err?.message ?? String(err);
+        }
+        assert(rebindBlocked, 'DNS rebinding to private IP at proxy connect time must be blocked');
+        assert(/resolves to private IP/.test(rebindMessage), `unexpected rebind error message: ${rebindMessage}`);
+        assert(connectTargets.length === countBeforeRebind, 'blocked DNS rebinding must not open proxy CONNECT tunnel');
+        console.log('✅ DNS rebinding between pre-flight check and proxy connect is blocked without tunneling');
+
+        // 3. Trusted static hosts preserve normal proxy agent for engine APIs.
+        const trustedOpts = buildAxiosRequestOptions({ trustedStaticHost: true });
+        assert(trustedOpts.httpAgent?.constructor?.name === 'HttpsProxyAgent', 'trustedStaticHost should use base HttpsProxyAgent');
+        assert(pinnedOpts.httpAgent?.constructor?.name === 'SsrfSafeHttpsProxyAgent', 'default proxied request should use SsrfSafeHttpsProxyAgent');
+        console.log('✅ untrusted proxy requests enforce SsrfSafeHttpsProxyAgent while trusted static hosts keep base HttpsProxyAgent');
+    } finally {
+        await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
+        await new Promise<void>((resolve) => markerServer.close(() => resolve()));
+    }
+}
+
+main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+});

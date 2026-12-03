@@ -74,15 +74,10 @@ export function assertPublicHttpUrl(url: string | URL, label: string = 'URL'): v
     }
 }
 
-// DNS-resolves hostnames and rejects private answers. Needed for proxy mode,
-// where request-filtering-agent isn't in the chain.
-export async function assertPublicHttpUrlResolved(url: string | URL, label: string = 'URL'): Promise<void> {
-    const parsed = typeof url === 'string' ? new URL(url) : url;
-    assertPublicHttpUrl(parsed, label);
-
-    const host = stripIpv6Brackets(parsed.hostname);
+async function resolvePublicHostAddresses(rawHost: string, label: string): Promise<string[] | undefined> {
+    const host = stripIpv6Brackets(rawHost.trim());
     if (isIP(host) !== 0) {
-        return;
+        return undefined;
     }
 
     let resolved: LookupResult;
@@ -91,11 +86,38 @@ export async function assertPublicHttpUrlResolved(url: string | URL, label: stri
     } catch {
         throw new Error(`${label} could not be resolved`);
     }
+    if (resolved.length === 0) {
+        throw new Error(`${label} could not be resolved`);
+    }
     const blockedIps = resolved
         .filter((entry) => isPrivateOrLocalHostname(entry.address) && !isAllowedFakeIp(entry.address))
         .map((entry) => entry.address);
     if (blockedIps.length > 0) {
         const ipList = blockedIps.join(', ');
-        throw new Error(`${label} (${parsed.hostname}) resolves to private IP(s) (${ipList}), which is not allowed. If these are synthetic fake-IP DNS results, set FAKE_IP_CIDRS to the CIDR configured by your proxy (for example 198.18.0.0/15)`);
+        throw new Error(`${label} (${rawHost}) resolves to private IP(s) (${ipList}), which is not allowed. If these are synthetic fake-IP DNS results, set FAKE_IP_CIDRS to the CIDR configured by your proxy (for example 198.18.0.0/15)`);
     }
+    return resolved.map((entry) => entry.address);
+}
+
+// DNS-resolves hostnames and rejects private answers. Needed for proxy mode,
+// where request-filtering-agent isn't in the chain.
+export async function assertPublicHttpUrlResolved(url: string | URL, label: string = 'URL'): Promise<void> {
+    const parsed = typeof url === 'string' ? new URL(url) : url;
+    assertPublicHttpUrl(parsed, label);
+    await resolvePublicHostAddresses(parsed.hostname, label);
+}
+
+// Re-resolves a proxy target host at connection time, rejecting private/local
+// answers and returning a validated public IP to pin in HTTP CONNECT requests.
+export async function resolvePinnedPublicAddress(hostname: string, label: string = 'Request target'): Promise<string | undefined> {
+    if (isPrivateOrLocalHostname(hostname)) {
+        throw new Error(`${label} points to a private or local network target (${hostname}), which is not allowed`);
+    }
+    const resolved = await resolvePublicHostAddresses(hostname, label);
+    if (!resolved) {
+        return stripIpv6Brackets(hostname.trim());
+    }
+    // Synthetic FAKE_IP_CIDRS addresses only exist in local/TUN DNS resolvers;
+    // keep the original hostname when no real public address was returned.
+    return resolved.find((address) => !isAllowedFakeIp(address));
 }
