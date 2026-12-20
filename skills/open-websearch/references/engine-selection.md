@@ -17,6 +17,15 @@ Engine choice is heuristic, not mandatory. If a preferred engine is unavailable,
 
 - Use `hackernews` for Hacker News stories and technology-community discussions. Results link to the submitted page when available and otherwise to the Hacker News discussion.
 - Use `keenable` for general web search through Keenable's keyless public API. It calls an API instead of scraping a results page, so it is not affected by anti-bot pages; the public tier is rate limited per IP.
+- Use `context` only for trials and your own interactive session. Context.dev's keyless tier is not for production traffic, so it is never the default. It returns up to 10 results per query, calls an API instead of scraping, and is rate-limited. Select it per request with `--engine context` (CLI) or `engines: ["context"]` (MCP). Unsupported settings: `DEFAULT_SEARCH_ENGINE=context`, and an `ALLOWED_SEARCH_ENGINES` list that contains only context. The server refuses to start with a configuration error. A mixed list such as `context,keenable` is supported: the default becomes the first allowed engine that is not context.
+
+## Context example
+
+For a trial from a built checkout of this repository, with network access and no API key. Keyless Context.dev requests are for trials and an agent's own session, not production traffic:
+
+```bash
+node build/index.js search "sqlite wal mode" --engine context --limit 3
+```
 
 ## Source-specific retrieval
 

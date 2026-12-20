@@ -8,7 +8,7 @@ import ipaddr from 'ipaddr.js';
 
 export interface AppConfig {
     // Search engine configuration
-    defaultSearchEngine: 'bing' | 'duckduckgo' | 'exa' | 'brave' | 'baidu' | 'csdn' | 'linuxdo'  | 'juejin' | 'startpage' | 'sogou' | 'hackernews' | 'keenable';
+    defaultSearchEngine: 'bing' | 'duckduckgo' | 'exa' | 'brave' | 'baidu' | 'csdn' | 'linuxdo'  | 'juejin' | 'startpage' | 'sogou' | 'hackernews' | 'keenable' | 'context';
     // List of allowed search engines (if empty, all engines are available)
     allowedSearchEngines: string[];
     // Search mode: request only, auto request then fallback, or force Playwright
@@ -74,10 +74,16 @@ export const config: AppConfig = {
 };
 
 // Valid search engines list
-const validSearchEngines = ['bing', 'duckduckgo', 'exa', 'brave', 'baidu', 'csdn', 'linuxdo', 'juejin', 'startpage', 'sogou', 'hackernews', 'keenable'];
+const validSearchEngines = ['bing', 'duckduckgo', 'exa', 'brave', 'baidu', 'csdn', 'linuxdo', 'juejin', 'startpage', 'sogou', 'hackernews', 'keenable', 'context'];
 const validSearchModes = ['request', 'auto', 'playwright'];
 const validPlaywrightPackages = ['auto', 'playwright', 'playwright-core'];
 const quietStartupLogs = process.env.OPEN_WEBSEARCH_QUIET_STARTUP === 'true';
+
+// Context.dev's keyless tier is for trials and an agent's own session, not production traffic, so Context is opt-in per request.
+const isContextName = (name: string): boolean => ['context', 'contextdev', 'context.dev'].includes(name.trim().toLowerCase());
+if (isContextName(config.defaultSearchEngine)) {
+    throw new Error('Invalid configuration: DEFAULT_SEARCH_ENGINE=context is not supported. Context.dev keyless search is opt-in per request and cannot be the server default. Unset DEFAULT_SEARCH_ENGINE or set it to another engine, such as bing, and select context for a search with --engine context or engines: ["context"].');
+}
 
 // Validate default search engine
 if (!validSearchEngines.includes(config.defaultSearchEngine)) {
@@ -132,12 +138,17 @@ if ((config.playwrightWsEndpoint || config.playwrightCdpEndpoint) && config.play
 
 // Validate allowed search engines
 if (config.allowedSearchEngines.length > 0) {
+    const requestsContext = config.allowedSearchEngines.some(isContextName);
     // Filter out invalid engines
     const invalidEngines = config.allowedSearchEngines.filter(engine => !validSearchEngines.includes(engine));
     if (invalidEngines.length > 0) {
         console.warn(`Invalid search engines detected and will be ignored: ${invalidEngines.join(', ')}`);
     }
     config.allowedSearchEngines = config.allowedSearchEngines.filter(engine => validSearchEngines.includes(engine));
+    const nonContextEngines = config.allowedSearchEngines.filter(engine => !isContextName(engine));
+    if (requestsContext && nonContextEngines.length === 0) {
+        throw new Error('Invalid configuration: ALLOWED_SEARCH_ENGINES allows only context, which is opt-in per request and cannot be the server default. Add another supported engine, for example ALLOWED_SEARCH_ENGINES=bing,context, or remove context from ALLOWED_SEARCH_ENGINES.');
+    }
 
     // If all engines were invalid, don't restrict (allow all engines)
     if (config.allowedSearchEngines.length === 0) {
@@ -146,8 +157,8 @@ if (config.allowedSearchEngines.length > 0) {
     // Check if default engine is in the allowed list
     else if (!config.allowedSearchEngines.includes(config.defaultSearchEngine)) {
         console.warn(`Default search engine "${config.defaultSearchEngine}" is not in the allowed engines list`);
-        // Update the default engine to the first allowed engine
-        config.defaultSearchEngine = config.allowedSearchEngines[0] as AppConfig['defaultSearchEngine'];
+        // Context.dev is opt-in per request, so the default is the first allowed engine that is not Context.dev
+        config.defaultSearchEngine = nonContextEngines[0] as AppConfig['defaultSearchEngine'];
         console.error(`Default search engine updated to "${config.defaultSearchEngine}"`);
     }
 }
